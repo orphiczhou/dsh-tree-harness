@@ -56,19 +56,58 @@ const SELF_SPEC = {
     'Introspect the calling session runtime configuration: model, permissions (preset/sandbox/approval), sandbox mode, workspace cwd, token usage — ' +
     'projected from the DSH session projcache. Effort (request-header only) and temperature (no host channel) are explicitly unavailable. ' +
     'Runtime mutation of these values is impossible by design; the only path is cancel + re-dispatch with a new assignee (e.g. tree_dispatch).',
-  parameters: { type: 'object', additionalProperties: false, properties: {}, required: [] },
+  parameters: { type: 'object', additionalProperties: false, properties: { debug: { type: 'boolean' } }, required: [] },
   output: {
     schema: { type: 'object' },
     render: ok((v) => {
       const s = v?.spec ?? {}
-      return `self_spec: session=${String(s.session_id ?? '?').slice(0, 8)} model=${s.model ?? '?'} · perms=${s.permissions?.preset ?? '?'}${s.permissions?.approval ? '/' + s.permissions.approval : ''} · sandbox=${s.sandbox_mode ?? '?'} · cwd=${s.cwd ?? '?'}${v?.source ? ' (' + v.source + ')' : ''}`
+      const debugText = s.__debug ? ' debug=' + JSON.stringify(s.__debug) : ''
+      return `self_spec: session=${String(s.session_id ?? '?').slice(0, 8)} model=${s.model ?? '?'} · perms=${s.permissions?.preset ?? '?'}${s.permissions?.approval ? '/' + s.permissions.approval : ''} · sandbox=${s.sandbox_mode ?? '?'} · cwd=${s.cwd ?? '?'}${s.cwd_source ? ' [' + s.cwd_source + ']' : ''}${debugText}${v?.source ? ' (' + v.source + ')' : ''}`
     }),
   },
-  execute: async (_args, exec) => {
+  execute: async (args, exec) => {
     const session = exec?.agent?.session
+    const header = session?.header ?? {}
     const sessionId = session?.id ?? session?.header?.sessionId ?? session?.header?.id ?? process.env.DSH_SESSION_ID ?? null
     if (!sessionId) {
       throw new Error('self_spec: cannot resolve calling session id (exec.agent.session unavailable and DSH_SESSION_ID unset)')
+    }
+    // projcache 的 identity.cwd 会在「子会话 cwd 与父工作区不同」时留成父 cwd（如 subagent cwd 覆盖）。
+    // 真实 cwd 由宿主 workingDirectory 服务持有（agent.ctx 可取）；exec.cwd/会话头都只是创建时快照。
+    let wdProbe = null
+    if (args?.debug === true) {
+      wdProbe = {
+        ctx_type: typeof exec?.agent?.ctx,
+        has_get: typeof exec?.agent?.ctx?.get === 'function',
+      }
+      try {
+        const svc = exec?.agent?.ctx?.get?.('workingDirectory')
+        wdProbe.svc_type = typeof svc
+        wdProbe.svc_keys = svc && typeof svc === 'object' ? Object.keys(svc).slice(0, 24) : null
+        if (svc && typeof svc.get === 'function') {
+          try { wdProbe.wd = svc.get(session) } catch (e) { wdProbe.wd_err = String(e?.message ?? e) }
+        } else if (svc && typeof svc.cwd === 'string') wdProbe.wd = svc.cwd
+      } catch (e) { wdProbe.wd_err = String(e?.message ?? e) }
+    }
+    const withLiveCwd = (spec, notes) => {
+      const liveCwd = wdProbe?.wd ?? exec?.cwd ?? header.cwd ?? header.workingDirectory ?? session?.cwd
+      if (args?.debug === true) {
+        spec.__debug = {
+          wd: wdProbe?.wd,
+          wd_err: wdProbe?.wd_err,
+          header_cwd: header.cwd,
+          exec_cwd: exec?.cwd,
+          options_keys: Object.keys(exec?.agent?.options ?? {}),
+        }
+      }
+      if (liveCwd) {
+        if (spec.cwd && spec.cwd !== liveCwd) notes.cwd_mismatch = `projcache=${spec.cwd} live=${liveCwd}`
+        spec.cwd = liveCwd
+        spec.cwd_source = wdProbe?.wd ? 'workingDirectory service' : exec?.cwd ? 'exec.cwd' : 'live session'
+      } else if (spec.cwd) {
+        spec.cwd_source = 'projcache identity'
+      }
+      return spec
     }
     const notes = {
       effort: 'unavailable: reasoning effort lives only in LLM request headers; no persistent channel (host change required)',
@@ -84,12 +123,12 @@ const SELF_SPEC = {
           await new Promise((r) => setTimeout(r, 3_000))
           raw = await readProjcache(p)
         }
-        return lossless({ spec: projectSpec(raw, sessionId), source: `projcache ${p}`, notes })
+        return lossless({ spec: withLiveCwd(projectSpec(raw, sessionId), notes), source: `projcache ${p}`, notes })
       } catch { /* 下一候选 */ }
     }
     // projcache 不可读(会话尚未落盘/布局变更):仍返回会话身份与诚实降级说明
     return lossless({
-      spec: projectSpec({}, sessionId),
+      spec: withLiveCwd(projectSpec({}, sessionId), notes),
       source: 'degraded: projcache not found for this session',
       notes,
     })
